@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import os
+
 import logging
 import time
 import unicodedata
@@ -2204,10 +2206,21 @@ class ResponsesRequest(PDRoutingFields):
         if max_tokens is not None:
             max_tokens -= 2
 
+        # A cap per response stops a reasoning loop early instead of filling the context.
+        response_cap = os.environ.get("SGLANG_RESPONSES_MAX_OUTPUT")
+        if response_cap:
+            max_tokens = min(max_tokens or int(response_cap), int(response_cap))
+
         temperature = self.temperature
         if temperature is None:
             temperature = default_params.get(
-                "temperature", self._DEFAULT_SAMPLING_PARAMS["temperature"]
+                "temperature",
+                float(
+                    os.environ.get(
+                        "SGLANG_RESPONSES_TEMPERATURE",
+                        self._DEFAULT_SAMPLING_PARAMS["temperature"],
+                    )
+                ),
             )
 
         top_p = self.top_p
@@ -2235,6 +2248,25 @@ class ResponsesRequest(PDRoutingFields):
         for key, value in default_params.items():
             if key not in params or params[key] is None:
                 params[key] = value
+
+        # A reasoning budget per response: past it the reasoner grammar closes the thinking block, so
+        # a reasoning loop turns into an action instead of hitting the output cap and failing the
+        # session. Needs --enable-strict-thinking.
+        # One fixed seed for every request: seeded sampling draws per (seed, token position), so the
+        # same prompt samples the same tokens and a re-run reproduces while temperature stays above 0.
+        seed = os.environ.get("SGLANG_RESPONSES_SEED")
+        if seed and params.get("sampling_seed") is None:
+            params["sampling_seed"] = int(seed)
+        for name in ("top_k", "top_p", "presence_penalty"):
+            value = os.environ.get(f"SGLANG_RESPONSES_{name.upper()}")
+            if value and params.get(name) in (None, self._DEFAULT_SAMPLING_PARAMS.get(name)):
+                params[name] = int(value) if name == "top_k" else float(value)
+
+        thinking_cap = os.environ.get("SGLANG_RESPONSES_MAX_THINKING")
+        if thinking_cap:
+            custom = dict(params.get("custom_params") or {})
+            custom["thinking_budget"] = int(thinking_cap)
+            params["custom_params"] = custom
 
         json_schema = self._json_schema_from_text_format(self.text)
         if json_schema is not None:
