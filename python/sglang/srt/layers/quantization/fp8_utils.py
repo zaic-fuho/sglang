@@ -2684,6 +2684,19 @@ def apply_fp8_linear_bmm_flashinfer(
     return output.view(*output_shape)
 
 
+# Local addition: route channelwise FP8 GEMMs to torch._scaled_mm (see apply_fp8_linear). Off unless set.
+_FP8_NVJET_MODE = __import__("os").environ.get("SGLANG_FP8_NVJET", "").strip().lower()
+if _FP8_NVJET_MODE not in ("", "rowwise", "epilogue"):
+    raise ValueError(f"SGLANG_FP8_NVJET must be rowwise or epilogue, got {_FP8_NVJET_MODE!r}")
+_FP8_NVJET_ONES = {}
+
+
+def _fp8_nvjet_one(device):
+    if device not in _FP8_NVJET_ONES:
+        _FP8_NVJET_ONES[device] = torch.ones((), device=device, dtype=torch.float32)
+    return _FP8_NVJET_ONES[device]
+
+
 def apply_fp8_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -2823,6 +2836,25 @@ def apply_fp8_linear(
                     qinput, x_scale = per_token_group_quant_fp8(
                         input_2d, group_size=input_2d.shape[1]
                     )
+
+    if channelwise_cutlass and _FP8_NVJET_MODE and _is_cuda:
+        # Local addition (SGLANG_FP8_NVJET=rowwise|epilogue): run the channelwise FP8 GEMM through
+        # torch._scaled_mm (cuBLASLt / nvjet on SM120) instead of the sgl-kernel CUTLASS channelwise kernel,
+        # with the same per-token x per-channel numerics. weight is [K, N]; weight_scale is (1, N).
+        qinput = qinput.view(-1, qinput.shape[-1])
+        x_s = x_scale.float().reshape(-1, 1)
+        if x_s.shape[0] != qinput.shape[0]:
+            x_s = x_s.expand(qinput.shape[0], 1).contiguous()
+        w_s = weight_scale.float().reshape(1, -1)
+        if _FP8_NVJET_MODE == "rowwise":
+            output = torch._scaled_mm(qinput, weight, scale_a=x_s, scale_b=w_s, out_dtype=output_dtype)
+        else:
+            one = _fp8_nvjet_one(qinput.device)
+            output = torch._scaled_mm(qinput, weight, scale_a=one, scale_b=one, out_dtype=output_dtype)
+            output.mul_(x_s * w_s)
+        if bias is not None:
+            output.add_(bias)
+        return output.view(*output_shape)
 
     if channelwise_cutlass:
         # A tuned config exists only for shapes where tuned Triton beat the
