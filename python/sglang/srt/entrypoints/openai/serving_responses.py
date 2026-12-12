@@ -1291,13 +1291,15 @@ class OpenAIServingResponses(OpenAIServingChat):
             output_items.append(message)
         custom_names = custom_tool_names(request.tools)
         tool_names = request._tool_state.names
-        if self.tool_call_parser == "muse":
-            tool_names = {
+        tool_names = {
+            **tool_names,
+            **{
                 call_name: {"namespace": namespace, "name": name}
                 for call_name, (namespace, name) in namespace_function_names(
                     request.tools
                 ).items()
-            }
+            },
+        }
         for call in calls:
             item = self._make_tool_call_item(
                 call.name, call.parameters, custom_names, tool_names
@@ -1421,7 +1423,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         chat_tools = []
         is_muse = self.tool_call_parser == "muse"
         for tool in request.tools:
-            if is_muse and tool.type == "namespace" and tool.name:
+            if tool.type == "namespace" and tool.name:
                 # Members are called as ``<namespace>.<function>``; register those
                 # names so the tool-call parser accepts the calls.
                 for member in namespace_functions(tool):
@@ -1605,7 +1607,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             else:
                 raw = "{}"
             name = message.get("name")
-            if tool_call_parser == "muse" and message.get("namespace"):
+            if message.get("namespace"):
                 name = f"{message['namespace']}.{name}"
             return cls._chat_tool_call_message(message, name, raw)
         if msg_type == "custom_tool_call":
@@ -2313,11 +2315,7 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         chat_tools = self._response_tools_to_chat_tools(request)
         custom_names = custom_tool_names(request.tools)
-        namespace_names = (
-            namespace_function_names(request.tools)
-            if self.tool_call_parser == "muse"
-            else {}
-        )
+        namespace_names = namespace_function_names(request.tools)
         tool_choice = request.effective_tool_choice()
         required_json = self._uses_required_tool_json(request, chat_tools)
         encoding_output = self._encoding_output()
