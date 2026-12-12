@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import asyncio
 import json
 import logging
@@ -517,6 +518,20 @@ class OpenAIServingResponses(OpenAIServingChat):
                             else None
                         ),
                     )
+                    # A request with "X-Sampling: 1" samples with SGLANG_RESPONSES_SAMPLE_* settings
+                    # instead of the server default, so a harness can retry a looping session
+                    # with sampling while every other session stays greedy.
+                    if raw_request is not None and raw_request.headers.get("x-sampling") == "1":
+                        for key, cast in (("temperature", float), ("top_p", float), ("top_k", int),
+                                          ("presence_penalty", float)):
+                            value = os.environ.get(f"SGLANG_RESPONSES_SAMPLE_{key.upper()}")
+                            if value is not None and isinstance(sampling_params, dict):
+                                sampling_params[key] = cast(value)
+                        # Independent attempts at one question need different seeds, or seeded
+                        # sampling makes them identical.
+                        seed_header = raw_request.headers.get("x-sampling-seed")
+                        if seed_header is not None and isinstance(sampling_params, dict):
+                            sampling_params["sampling_seed"] = int(seed_header)
                     if processed_messages is not None:
                         set_request_reasoning_end_token_ids(
                             sampling_params,
