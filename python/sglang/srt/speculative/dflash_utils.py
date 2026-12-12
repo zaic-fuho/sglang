@@ -987,8 +987,12 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_for_final_sampling: Optional[torch.Tensor] = None,
     use_sparse_topk: bool = True,
+    positions: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute DFlash accept lengths and bonus tokens for non-greedy sampling.
+
+    With per-request sampling seeds and the block's start positions, the accept coins are hashed
+    from (seed, position) like the regular seeded sampler, so seeded sampling reproduces.
 
     This is a chain-specialized variant of speculative target-only verification:
       - DFlash proposals are linear (topk == 1), so each verify level has at most one candidate.
@@ -1062,6 +1066,20 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
 
     # The full-vocabulary matrices die with this step, so their bytes may come
     # from the graph pool's idle storage. Anything outliving the scope is not.
+    seeds = getattr(sampling_info, "sampling_seed", None)
+    if uniform_samples is None and seeds is not None and positions is not None:
+        from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
+
+        # Column salt keeps these draws apart from the token sampler's (which hashes vocab ids).
+        columns = torch.arange(draft_token_num + 1, device=device, dtype=torch.int64) + (1 << 30)
+        hashed = murmur_hash32(
+            seeds.to(device=device).view(-1).to(torch.uint64),
+            positions.to(device=device).view(-1).to(torch.int64),
+            columns,
+        ).to(torch.float64) / float(torch.iinfo(torch.uint32).max)
+        uniform_samples = hashed[:, :draft_token_num].to(torch.float32).clamp_(0.0, 1.0 - 2**-24)
+        uniform_samples_for_final_sampling = hashed[:, draft_token_num].to(torch.float32).clamp_(0.0, 1.0 - 2**-24)
+
     with borrow_graph_pool(user="DFLASH verify probabilities"):
         if uniform_samples is None:
             coins = torch.rand(
